@@ -1,13 +1,27 @@
-import app, { state, navigate } from './server/index'
+import app, { sessionFor, statePayload, navigate } from './server/index'
+import type { PresentationState } from './server/index'
 
-const PORT = 3000
+const PORT = Number(process.env.PORT) || 3000
+
+// ws.data set via server.upgrade(req, data) is not delivered in Bun 1.4.x, so
+// clients report their session id in the first message after connecting.
+const wsSessions = new Map<WebSocket, PresentationState>()
+
+function bindSession(ws: WebSocket, sessionId: string | null) {
+  const prev = wsSessions.get(ws)
+  if (prev) prev.connectedClients.delete(ws)
+  const session = sessionFor(sessionId)
+  session.connectedClients.add(ws)
+  wsSessions.set(ws, session)
+  return session
+}
 
 Bun.serve({
   port: PORT,
   hostname: '0.0.0.0',
   fetch(req, server) {
     const url = new URL(req.url)
-    
+
     if (url.pathname === '/ws') {
       const upgraded = server.upgrade(req)
       if (!upgraded) {
@@ -15,31 +29,29 @@ Bun.serve({
       }
       return
     }
-    
+
     return app.fetch(req)
   },
   websocket: {
-    open(ws) {
-      state.connectedClients.add(ws)
-      ws.send(JSON.stringify({
-        type: 'state',
-        payload: {
-          pdfId: state.pdfId,
-          currentPage: state.currentPage,
-          totalPages: state.totalPages,
-          currentSlide: state.slides[state.currentPage] || null,
-          nextSlide: state.slides[state.currentPage + 1] || null,
-        }
-      }))
+    open() {
+      // Wait for the client's init message before binding a session.
     },
     close(ws) {
-      state.connectedClients.delete(ws)
+      wsSessions.get(ws)?.connectedClients.delete(ws)
+      wsSessions.delete(ws)
     },
     message(ws, message) {
       try {
-        const msg = JSON.parse(message.toString())
-        if (msg.type === 'navigate') {
-          navigate(msg.payload.direction, ws)
+        const raw = typeof message === 'string' ? message : Buffer.from(message).toString('utf-8')
+        const msg = JSON.parse(raw)
+        if (msg.type === 'init') {
+          const session = bindSession(ws, typeof msg.session === 'string' ? msg.session : null)
+          ws.send(JSON.stringify({ type: 'state', payload: statePayload(session) }))
+          return
+        }
+        const session = wsSessions.get(ws) ?? sessionFor(null)
+        if (msg.type === 'navigate' && (msg.payload?.direction === 'next' || msg.payload?.direction === 'prev')) {
+          navigate(session, msg.payload.direction)
         }
       } catch {}
     }
@@ -58,4 +70,5 @@ for (const name of Object.keys(interfaces)) {
 }
 console.log(`Display at http://localhost:${PORT}/display`)
 console.log(`Controller at http://localhost:${PORT}/controller`)
+console.log(`Library at http://localhost:${PORT}/library`)
 console.log(`WebSocket at ws://localhost:${PORT}/ws`)

@@ -1,0 +1,56 @@
+services:
+  controller:
+    build: .
+    image: pres-controller
+    restart: unless-stopped
+    ports:
+      # LAN access for the display screen / local phones. Remove this to expose
+      # only via Tailscale Funnel.
+      - "${HOST_PORT:-3000}:3000"
+    environment:
+      PORT: "3000"
+      TAILSCALE_AUTHKEY: ${TAILSCALE_AUTHKEY:-}   # enables the ts daemon when set
+      TS_HOSTNAME: ${TS_HOSTNAME:-pres-controller}
+      DATABASE_URL: postgres://pres:pres@postgres:5432/pres
+      REDIS_URL: redis://redis:6379
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    volumes:
+      - ts-state:/var/lib/tailscale
+      - uploads:/app/uploads
+
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: pres
+      POSTGRES_PASSWORD: pres
+      POSTGRES_DB: pres
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "pres"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    volumes:
+      - redisdata:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+volumes:
+  ts-state:
+  uploads:
+  pgdata:
+  redisdata:
+

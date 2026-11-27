@@ -3,3 +3,4 @@ node_modules/
 dist/
 uploads/
 test_pdf_path2d.mjs
+.env
