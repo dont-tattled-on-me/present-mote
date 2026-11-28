@@ -33,6 +33,9 @@ Bun.serve({
     return app.fetch(req)
   },
   websocket: {
+    idleTimeout: 120,
+    sendPings: true,
+    perMessageDeflate: false,
     open() {
       // Wait for the client's init message before binding a session.
     },
@@ -44,6 +47,10 @@ Bun.serve({
       try {
         const raw = typeof message === 'string' ? message : Buffer.from(message).toString('utf-8')
         const msg = JSON.parse(raw)
+        if (msg.type === 'ping') {
+          ws.send('{"type":"pong"}')
+          return
+        }
         if (msg.type === 'init') {
           const session = bindSession(ws, typeof msg.session === 'string' ? msg.session : null)
           ws.send(JSON.stringify({ type: 'state', payload: statePayload(session) }))
@@ -72,3 +79,8 @@ console.log(`Display at http://localhost:${PORT}/display`)
 console.log(`Controller at http://localhost:${PORT}/controller`)
 console.log(`Library at http://localhost:${PORT}/library`)
 console.log(`WebSocket at ws://localhost:${PORT}/ws`)
+const publicOrigin = (process.env.PUBLIC_ORIGIN || '').trim().replace(/\/$/, '')
+if (publicOrigin) {
+  const wsOrigin = publicOrigin.replace(/^https:/, 'wss:').replace(/^http:/, 'ws:')
+  console.log(`Public WebSocket at ${wsOrigin}/ws`)
+}

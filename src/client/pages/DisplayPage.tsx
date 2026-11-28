@@ -68,6 +68,8 @@ export function DisplayPage() {
               className="slide-image"
               src={state.currentSlide.imageData}
               alt={`Slide ${state.currentSlide.pageNum}`}
+              loading="lazy"
+              decoding="async"
             />
           ) : (
             <div className="slide-placeholder">
@@ -87,6 +89,8 @@ export function DisplayPage() {
               className="slide-image"
               src={state.nextSlide.imageData}
               alt={`Slide ${state.nextSlide.pageNum}`}
+              loading="lazy"
+              decoding="async"
             />
           ) : (
             <div className="slide-placeholder">

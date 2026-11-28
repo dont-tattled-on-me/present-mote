@@ -3,6 +3,8 @@ services:
     build: .
     image: pres-controller
     restart: unless-stopped
+    ports:
+      - "${APP_PORT:-3000}:3000"
     environment:
       PORT: "3000"
       DATABASE_URL: postgres://pres:pres@postgres:5432/pres

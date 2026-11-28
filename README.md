@@ -47,6 +47,7 @@ Set `CLOUDFLARE_TUNNEL_TOKEN` in `.env` and point the tunnel's public hostname i
 | Variable | Required | Description |
 |---|---|---|
 | CLOUDFLARE_TUNNEL_TOKEN | yes | Cloudflare Tunnel token (`cloudflared` sidecar) |
+| APP_PORT | no | Host port exposed for the app (default: 3000) |
 | PUBLIC_ORIGIN | no | Public URL for Discord OAuth (e.g. https://slides.example.com) |
 | DISCORD_CLIENT_ID | no | Discord OAuth app client ID |
 | DISCORD_CLIENT_SECRET | no | Discord OAuth app client secret |

@@ -25,14 +25,13 @@ store.initDb().catch((e) => console.error('db init failed:', e.message))
 
 export type Slide = {
   pageNum: number
-  imageData: string
+  buffer: Buffer
   width: number
   height: number
 }
 
 export type PresentationState = {
   pdfId: string | null
-  slides: Slide[]
   currentPage: number
   totalPages: number
   connectedClients: Set<WebSocket>
@@ -41,7 +40,6 @@ export type PresentationState = {
 // One presentation state per connected client group (session id in the WS URL).
 export const state: PresentationState = {
   pdfId: null,
-  slides: [],
   currentPage: 0,
   totalPages: 0,
   connectedClients: new Set(),
@@ -53,50 +51,64 @@ export function sessionFor(id: string | null | undefined): PresentationState {
   const key = id || '_'
   let s = sessions.get(key)
   if (!s) {
-    s = { pdfId: null, slides: [], currentPage: 0, totalPages: 0, connectedClients: new Set() }
+    s = { pdfId: null, currentPage: 0, totalPages: 0, connectedClients: new Set() }
     sessions.set(key, s)
   }
   return s
 }
 
-const pdfCache = new Map<string, Slide[]>()
+const pdfDocCache = new Map<string, Promise<any>>()
+const slideCache = new Map<string, Promise<Slide>>()
 
-async function renderPdfToImages(pdfPath: string): Promise<Slide[]> {
-  const cached = pdfCache.get(pdfPath)
-  if (cached) return cached
-
-  const data = new Uint8Array(readFileSync(pdfPath))
-
-  const pdf = await pdfjsLib.getDocument({
-    data,
-    workerSrc: pdfjsLib.GlobalWorkerOptions.workerSrc,
-    standardFontDataUrl: `${PDFJS_DIR}/standard_fonts/`,
-  }).promise
-
-  const slides: Slide[] = []
-
-  for (let i = 1; i <= pdf.numPages; i++) {
-    const page = await pdf.getPage(i)
-    const viewport = page.getViewport({ scale: 2.0 })
-    const canvas = createCanvas(viewport.width, viewport.height)
-    const context = canvas.getContext('2d')
-    context.fillStyle = 'white'
-    context.fillRect(0, 0, viewport.width, viewport.height)
-
-    await page.render({ canvasContext: context, viewport }).promise
-
-    const buffer = canvas.toBuffer('image/png')
-
-    slides.push({
-      pageNum: i,
-      imageData: `data:image/png;base64,${buffer.toString('base64')}`,
-      width: viewport.width,
-      height: viewport.height,
+function getPdfDoc(pdfPath: string) {
+  let docPromise = pdfDocCache.get(pdfPath)
+  if (!docPromise) {
+    const data = new Uint8Array(readFileSync(pdfPath))
+    docPromise = pdfjsLib.getDocument({
+      data,
+      workerSrc: pdfjsLib.GlobalWorkerOptions.workerSrc,
+      standardFontDataUrl: `${PDFJS_DIR}/standard_fonts/`,
+    }).promise.catch((err) => {
+      pdfDocCache.delete(pdfPath)
+      throw err
     })
+    pdfDocCache.set(pdfPath, docPromise)
   }
+  return docPromise
+}
 
-  pdfCache.set(pdfPath, slides)
-  return slides
+async function getPdfPageCount(pdfPath: string): Promise<number> {
+  const pdf = await getPdfDoc(pdfPath)
+  return pdf.numPages
+}
+
+function renderPdfPage(pdfPath: string, pageNum: number): Promise<Slide | null> {
+  const key = `${pdfPath}#${pageNum}`
+  let slidePromise = slideCache.get(key)
+  if (!slidePromise) {
+    slidePromise = (async () => {
+      const pdf = await getPdfDoc(pdfPath)
+      if (pageNum < 1 || pageNum > pdf.numPages) return null
+      const page = await pdf.getPage(pageNum)
+      const viewport = page.getViewport({ scale: 2.0 })
+      const canvas = createCanvas(viewport.width, viewport.height)
+      const context = canvas.getContext('2d')
+      context.fillStyle = 'white'
+      context.fillRect(0, 0, viewport.width, viewport.height)
+      await page.render({ canvasContext: context, viewport }).promise
+      return {
+        pageNum,
+        buffer: canvas.toBuffer('image/png'),
+        width: viewport.width,
+        height: viewport.height,
+      }
+    })().catch((err) => {
+      slideCache.delete(key)
+      throw err
+    })
+    slideCache.set(key, slidePromise)
+  }
+  return slidePromise
 }
 
 function broadcastTo(session: PresentationState, message: object, exclude?: WebSocket) {
@@ -108,13 +120,23 @@ function broadcastTo(session: PresentationState, message: object, exclude?: WebS
   }
 }
 
+function slideMeta(pdfId: string | null, pageIdx: number, totalPages: number) {
+  if (!pdfId || pageIdx < 0 || pageIdx >= totalPages) return null
+  return {
+    pageNum: pageIdx + 1,
+    imageData: `/api/slides/${encodeURIComponent(pdfId)}/${pageIdx + 1}`,
+    width: 0,
+    height: 0,
+  }
+}
+
 export function statePayload(session: PresentationState) {
   return {
     pdfId: session.pdfId,
     currentPage: session.currentPage,
     totalPages: session.totalPages,
-    currentSlide: session.slides[session.currentPage] || null,
-    nextSlide: session.slides[session.currentPage + 1] || null,
+    currentSlide: slideMeta(session.pdfId, session.currentPage, session.totalPages),
+    nextSlide: slideMeta(session.pdfId, session.currentPage + 1, session.totalPages),
   }
 }
 
@@ -244,30 +266,30 @@ app.post('/api/upload', async (c) => {
   writeFileSync(pdfPath, Buffer.from(await file.arrayBuffer()))
 
   try {
-    const slides = await renderPdfToImages(pdfPath)
+    const totalPages = await getPdfPageCount(pdfPath)
 
-    if (slides.length === 0) {
+    if (totalPages === 0) {
       return c.json({ error: 'PDF has no pages' }, 400)
     }
 
     session.pdfId = id
-    session.slides = slides
     session.currentPage = 0
-    session.totalPages = slides.length
+    session.totalPages = totalPages
 
     let saved = false
     if (store.dbAvailable()) {
       try {
-        await store.insertPresent({ id, name: file.name, pages: slides.length, discordId: user?.sub ?? null })
+        await store.insertPresent({ id, name: file.name, pages: totalPages, discordId: user?.sub ?? null })
         saved = true
       } catch (e) {
         console.error('db insert failed:', e instanceof Error ? e.message : e)
       }
     }
 
+    renderPdfPage(pdfPath, 1).catch(() => {})
     broadcastTo(session, { type: 'state', payload: statePayload(session) })
 
-    return c.json({ id, totalPages: slides.length, saved })
+    return c.json({ id, totalPages, saved })
   } catch (e) {
     const msg = e instanceof Error ? e.message : String(e)
     if (msg.includes('Invalid PDF') || msg.includes('corrupt') || msg.includes('password') || msg.includes('EOF') || msg.includes('missing') || msg.includes('stream') || msg.includes('dictionary') || msg.includes('empty')) {
@@ -286,15 +308,15 @@ app.post('/api/load', async (c) => {
   if (!pdfPath) return c.json({ error: 'Not found' }, 404)
 
   const session = sessionFor(sid)
-  const slides = await renderPdfToImages(pdfPath)
-  if (slides.length === 0) return c.json({ error: 'PDF has no pages' }, 400)
+  const totalPages = await getPdfPageCount(pdfPath)
+  if (totalPages === 0) return c.json({ error: 'PDF has no pages' }, 400)
 
   session.pdfId = id
-  session.slides = slides
   session.currentPage = 0
-  session.totalPages = slides.length
+  session.totalPages = totalPages
+  renderPdfPage(pdfPath, 1).catch(() => {})
   broadcastTo(session, { type: 'state', payload: statePayload(session) })
-  return c.json({ id, totalPages: slides.length })
+  return c.json({ id, totalPages })
 })
 
 // ---- Navigation (REST) ----
@@ -308,6 +330,23 @@ app.post('/api/navigate', async (c) => {
 // ---- Current state (REST) ----
 app.get('/api/state', (c) => {
   return c.json(statePayload(sessionFor(c.req.query('session'))))
+})
+
+// ---- Slide PNG (lazy per-page render + immutable HTTP cache) ----
+app.get('/api/slides/:pdfId/:page', async (c) => {
+  const pdfId = c.req.param('pdfId')
+  const page = Number(c.req.param('page'))
+  if (!/^[0-9a-f-]{36}$/i.test(pdfId) || !Number.isInteger(page) || page < 1) {
+    return c.text('Invalid slide request', 400)
+  }
+  const pdfPath = findPdf(pdfId)
+  if (!pdfPath) return c.notFound()
+  const slide = await renderPdfPage(pdfPath, page)
+  if (!slide) return c.notFound()
+  return c.body(slide.buffer, 200, {
+    'Content-Type': 'image/png',
+    'Cache-Control': 'public, max-age=31536000, immutable',
+  })
 })
 
 // ---- Resolve an id (uuid or share token) to a pull location ----
@@ -398,7 +437,8 @@ const DISPLAY_HTML = `<!DOCTYPE html>
   <style>
     * { margin: 0; padding: 0; box-sizing: border-box; }
     body { background: #000; min-height: 100vh; display: flex; align-items: center; justify-content: center; font-family: system-ui, sans-serif; }
-    #slide { max-width: 100%; max-height: 100vh; object-fit: contain; }
+    #slide { max-width: 100%; max-height: 100vh; object-fit: contain; transition: opacity 0.15s ease; }
+    #slide.loading { opacity: 0.45; }
     .status { position: fixed; bottom: 20px; right: 20px; color: #666; font-size: 14px; z-index: 1; }
     .connecting { color: #ffa500; }
     .connected { color: #00ff00; }
@@ -416,7 +456,7 @@ const DISPLAY_HTML = `<!DOCTYPE html>
   </style>
 </head>
 <body>
-  <img id="slide" src="" alt="Slide" style="display: none;" />
+  <img id="slide" src="" alt="Slide" loading="lazy" decoding="async" style="display: none;" />
   <div id="placeholder" style="display: none;">
     <svg width="64" height="64" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1"><rect x="3" y="4" width="18" height="13" rx="2"/><path d="M8 21h8M12 17v4"/></svg>
     <div>No presentation loaded</div>
@@ -433,15 +473,51 @@ const DISPLAY_HTML = `<!DOCTYPE html>
     const status = document.getElementById('status');
     const fsBtn = document.getElementById('fsBtn');
     let ws;
+    let activeSid = null;
+    let pingTimer = null;
+    let retryTimer = null;
+    let retryDelay = 300;
+    const preloaded = new Set();
 
+    function slideUrl(pdfId, pageNum) {
+      return '/api/slides/' + encodeURIComponent(pdfId) + '/' + pageNum;
+    }
+    function setSlideImg(img, url) {
+      if (!url || img.dataset.src === url) return;
+      img.dataset.src = url;
+      img.classList.add('loading');
+      img.onload = () => img.classList.remove('loading');
+      img.onerror = () => img.classList.remove('loading');
+      img.src = url;
+      if (img.complete && img.naturalWidth > 0) img.classList.remove('loading');
+    }
+    function preloadSlides(pdfId, pageIdx, total) {
+      if (!pdfId || !total) return;
+      const run = () => {
+        [pageIdx + 1, pageIdx + 2, pageIdx + 3, pageIdx - 1].forEach((idx) => {
+          if (idx >= 0 && idx < total) {
+            const url = slideUrl(pdfId, idx + 1);
+            if (!preloaded.has(url)) {
+              preloaded.add(url);
+              const img = new Image();
+              img.decoding = 'async';
+              img.src = url;
+            }
+          }
+        });
+      };
+      if ('requestIdleCallback' in window) requestIdleCallback(run, { timeout: 500 });
+      else setTimeout(run, 150);
+    }
     function show(loaded) {
       slide.style.display = loaded ? 'block' : 'none';
       placeholder.style.display = loaded ? 'none' : 'flex';
     }
     function applySlide(payload) {
       if (payload && payload.currentSlide) {
-        slide.src = payload.currentSlide.imageData;
+        setSlideImg(slide, payload.currentSlide.imageData);
         show(true);
+        preloadSlides(payload.pdfId, payload.currentPage, payload.totalPages);
       } else {
         show(false);
       }
@@ -455,19 +531,45 @@ const DISPLAY_HTML = `<!DOCTYPE html>
     }
 
     function connect(sessionId) {
+      activeSid = sessionId;
+      if (retryTimer) { clearTimeout(retryTimer); retryTimer = null; }
+      if (pingTimer) { clearInterval(pingTimer); pingTimer = null; }
+      if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
+        ws.onclose = null;
+        ws.close();
+      }
       ws = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/ws');
       ws.onopen = () => {
-        ws.send(JSON.stringify({ type: 'init', session: sessionId || null }));
+        retryDelay = 300;
+        ws.send(JSON.stringify({ type: 'init', session: activeSid || null }));
         status.textContent = 'Connected'; status.className = 'status connected';
+        pingTimer = setInterval(() => {
+          if (ws && ws.readyState === WebSocket.OPEN) ws.send('{"type":"ping"}');
+        }, 25000);
       };
-      ws.onclose = () => { status.textContent = 'Disconnected'; status.className = 'status disconnected'; };
+      ws.onclose = () => {
+        if (pingTimer) { clearInterval(pingTimer); pingTimer = null; }
+        status.textContent = 'Reconnecting...'; status.className = 'status disconnected';
+        const delay = retryDelay;
+        retryDelay = Math.min(retryDelay * 2, 3000);
+        retryTimer = setTimeout(() => connect(activeSid), delay);
+      };
       ws.onmessage = (e) => {
         const msg = JSON.parse(e.data);
+        if (msg.type === 'pong') return;
         if (msg.type === 'state' || msg.type === 'navigate' || msg.type === 'pdfLoaded') {
           applySlide(msg.payload);
         }
       };
     }
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'visible' && (!ws || ws.readyState !== WebSocket.OPEN)) {
+        connect(activeSid);
+      }
+    });
+    window.addEventListener('online', () => {
+      if (!ws || ws.readyState !== WebSocket.OPEN) connect(activeSid);
+    });
 
     // A shared token is not a live session: pull the PDF into a fresh session, then follow it.
     if (part) {
@@ -549,7 +651,8 @@ const CONTROLLER_HTML = `<!DOCTYPE html>
     }
     .slide-box { background: white; border-radius: 12px; box-shadow: 0 2px 8px rgba(0,0,0,0.1); overflow: hidden; }
     .slide-box h3 { padding: 10px 12px; margin: 0; background: #f8f8f8; border-bottom: 1px solid #eee; font-size: 13px; color: #666; }
-    .slide-box img { width: 100%; display: block; }
+    .slide-box img { width: 100%; display: block; transition: opacity 0.15s ease; }
+    .slide-box img.loading { opacity: 0.45; }
     #nextSlide { opacity: 0.65; }
     .controls { display: flex; gap: 12px; }
     .controls button {
@@ -585,11 +688,11 @@ const CONTROLLER_HTML = `<!DOCTYPE html>
       <input type="file" id="pdfInput" accept="application/pdf,.pdf" />
       <label for="pdfInput" class="upload-btn" id="uploadBtn">Upload PDF</label>
     </div>
-    <div class="library-link"><a href="/library">Saved presentations →</a></div>
+    <div class="library-link"><a id="libraryLink" href="/library">Saved presentations →</a></div>
     <div id="slidesArea" class="stage" style="display: none;">
       <div class="slide-box current">
         <h3>Current Slide</h3>
-        <img id="currentSlide" src="" alt="Current" />
+        <img id="currentSlide" src="" alt="Current" loading="lazy" decoding="async" />
       </div>
       <div class="controls">
         <button class="prev-btn" id="prevBtn" disabled>⟵ Previous</button>
@@ -597,7 +700,7 @@ const CONTROLLER_HTML = `<!DOCTYPE html>
       </div>
       <div class="slide-box next">
         <h3>Next Slide</h3>
-        <img id="nextSlide" src="" alt="Next" />
+        <img id="nextSlide" src="" alt="Next" loading="lazy" decoding="async" />
       </div>
       <div class="page-info">
         <span id="pageInfo">Slide 1 of 1</span>
@@ -634,36 +737,107 @@ const CONTROLLER_HTML = `<!DOCTYPE html>
     const part = ctrlIdx >= 0 ? (location.pathname.slice(ctrlIdx + 11).split('/')[1] || null) : null;
     let sessionId = part; // null = default shared session (pairs with plain /display)
     let ws;
+    let pingTimer = null;
+    let retryTimer = null;
+    let retryDelay = 300;
+    const preloaded = new Set();
+
+    function slideUrl(pdfId, pageNum) {
+      return '/api/slides/' + encodeURIComponent(pdfId) + '/' + pageNum;
+    }
+    function setSlideImg(img, url) {
+      if (!url || img.dataset.src === url) return;
+      img.dataset.src = url;
+      img.classList.add('loading');
+      img.onload = () => img.classList.remove('loading');
+      img.onerror = () => img.classList.remove('loading');
+      img.src = url;
+      if (img.complete && img.naturalWidth > 0) img.classList.remove('loading');
+    }
+    function preloadSlides(pdfId, pageIdx, total) {
+      if (!pdfId || !total) return;
+      const run = () => {
+        [pageIdx + 1, pageIdx + 2, pageIdx + 3, pageIdx - 1].forEach((idx) => {
+          if (idx >= 0 && idx < total) {
+            const url = slideUrl(pdfId, idx + 1);
+            if (!preloaded.has(url)) {
+              preloaded.add(url);
+              const img = new Image();
+              img.decoding = 'async';
+              img.src = url;
+            }
+          }
+        });
+      };
+      if ('requestIdleCallback' in window) requestIdleCallback(run, { timeout: 500 });
+      else setTimeout(run, 150);
+    }
+
+    function applyControllerState(payload) {
+      totalPages = payload.totalPages;
+      currentPage = payload.currentPage;
+      if (payload.pdfId) currentId = payload.pdfId;
+      if (payload.currentSlide) setSlideImg(currentSlide, payload.currentSlide.imageData);
+      if (payload.nextSlide) {
+        nextSlide.style.display = 'block';
+        setSlideImg(nextSlide, payload.nextSlide.imageData);
+      } else {
+        nextSlide.style.display = 'none';
+        nextSlide.dataset.src = '';
+        nextSlide.removeAttribute('src');
+      }
+      updateUI();
+      preloadSlides(currentId, currentPage, totalPages);
+    }
 
     function connect(sid) {
       sessionId = sid;
+      const libLink = document.getElementById('libraryLink');
+      if (libLink) libLink.href = sid ? '/library?session=' + encodeURIComponent(sid) : '/library';
+      if (retryTimer) { clearTimeout(retryTimer); retryTimer = null; }
+      if (pingTimer) { clearInterval(pingTimer); pingTimer = null; }
+      if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
+        ws.onclose = null;
+        ws.close();
+      }
       ws = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/ws');
       ws.onopen = () => {
+        retryDelay = 300;
         ws.send(JSON.stringify({ type: 'init', session: sessionId || null }));
         status.textContent = 'Connected'; status.className = 'status connected';
+        pingTimer = setInterval(() => {
+          if (ws && ws.readyState === WebSocket.OPEN) ws.send('{"type":"ping"}');
+        }, 25000);
       };
-      ws.onclose = () => { status.textContent = 'Disconnected'; status.className = 'status disconnected'; };
+      ws.onclose = () => {
+        if (pingTimer) { clearInterval(pingTimer); pingTimer = null; }
+        status.textContent = 'Reconnecting...'; status.className = 'status disconnected';
+        const delay = retryDelay;
+        retryDelay = Math.min(retryDelay * 2, 3000);
+        retryTimer = setTimeout(() => connect(sessionId), delay);
+      };
       ws.onmessage = (e) => {
         const msg = JSON.parse(e.data);
+        if (msg.type === 'pong') return;
         if (msg.type === 'state') {
           if (msg.payload.pdfId) {
             slidesArea.style.display = 'grid';
-            totalPages = msg.payload.totalPages;
-            currentPage = msg.payload.currentPage;
-            currentId = msg.payload.pdfId;
-            if (msg.payload.currentSlide) currentSlide.src = msg.payload.currentSlide.imageData;
-            if (msg.payload.nextSlide) nextSlide.src = msg.payload.nextSlide.imageData;
-            updateUI();
+            applyControllerState(msg.payload);
             refreshShare();
           }
         } else if (msg.type === 'navigate') {
-          currentPage = msg.payload.currentPage;
-          if (msg.payload.currentSlide) currentSlide.src = msg.payload.currentSlide.imageData;
-          if (msg.payload.nextSlide) nextSlide.src = msg.payload.nextSlide.imageData;
-          updateUI();
+          applyControllerState(msg.payload);
         }
       };
     }
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'visible' && (!ws || ws.readyState !== WebSocket.OPEN)) {
+        connect(sessionId);
+      }
+    });
+    window.addEventListener('online', () => {
+      if (!ws || ws.readyState !== WebSocket.OPEN) connect(sessionId);
+    });
 
     const status = document.getElementById('status');
     const uploadBtn = document.getElementById('uploadBtn');
@@ -749,13 +923,38 @@ const CONTROLLER_HTML = `<!DOCTYPE html>
     });
 
     function go(direction) {
-      if (ws.readyState === WebSocket.OPEN) {
+      if (currentId && totalPages > 0) {
+        const nextIdx = direction === 'next'
+          ? Math.min(currentPage + 1, totalPages - 1)
+          : Math.max(currentPage - 1, 0);
+        if (nextIdx !== currentPage) {
+          currentPage = nextIdx;
+          setSlideImg(currentSlide, slideUrl(currentId, currentPage + 1));
+          if (currentPage + 1 < totalPages) {
+            nextSlide.style.display = 'block';
+            setSlideImg(nextSlide, slideUrl(currentId, currentPage + 2));
+          } else {
+            nextSlide.style.display = 'none';
+            nextSlide.dataset.src = '';
+            nextSlide.removeAttribute('src');
+          }
+          updateUI();
+          preloadSlides(currentId, currentPage, totalPages);
+        }
+      }
+      if (ws && ws.readyState === WebSocket.OPEN) {
         ws.send(JSON.stringify({ type: 'navigate', payload: { direction } }));
+      } else {
+        fetch('/api/navigate', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ direction, session: sessionId }),
+        }).then(r => r.json()).then(applyControllerState).catch(() => {});
       }
     }
 
-    prevBtn.addEventListener('click', () => go('prev'));
-    nextBtn.addEventListener('click', () => go('next'));
+    prevBtn.addEventListener('pointerdown', (e) => { e.preventDefault(); if (!prevBtn.disabled) go('prev'); });
+    nextBtn.addEventListener('pointerdown', (e) => { e.preventDefault(); if (!nextBtn.disabled) go('next'); });
 
     // Swipe on the slide area
     let touchX = null;
@@ -852,6 +1051,7 @@ const LIBRARY_HTML = `<!DOCTYPE html>
     .item-actions { display: flex; gap: 8px; flex-wrap: wrap; }
     .item-actions button, .item-actions a { flex: 1; min-width: 100px; text-align: center; padding: 10px 8px; font-size: 14px; border-radius: 8px; border: none; cursor: pointer; font-weight: 600; text-decoration: none; }
     .open { background: #007aff; color: white; }
+    .replace { background: #ff9500; color: white; }
     .share-on { background: #34c759; color: white; }
     .share-off { background: #fff; color: #34c759; border: 2px solid #34c759 !important; }
     .del { background: #fff; color: #ff3b30; border: 2px solid #ff3b30 !important; }
@@ -906,6 +1106,11 @@ const LIBRARY_HTML = `<!DOCTYPE html>
     const wlNote = document.getElementById('wlNote');
     const wlList = document.getElementById('wlList');
     const toast = document.getElementById('toast');
+    const targetSession = new URLSearchParams(location.search).get('session') || undefined;
+    if (targetSession) {
+      const back = document.querySelector('.back');
+      if (back) back.href = '/controller/' + encodeURIComponent(targetSession);
+    }
     let toastTimer;
     function showToast(text) {
       toast.textContent = text;
@@ -994,6 +1199,31 @@ const LIBRARY_HTML = `<!DOCTYPE html>
         uuid.textContent = 'uuid ' + item.id + ' (tap to copy)';
         uuid.onclick = () => { navigator.clipboard.writeText(item.id).then(() => showToast('UUID copied')); };
         const actions = document.createElement('div'); actions.className = 'item-actions';
+        const replace = document.createElement('button');
+        replace.className = 'replace';
+        replace.textContent = 'Replace Display';
+        replace.onclick = async () => {
+          replace.disabled = true;
+          replace.textContent = 'Loading…';
+          try {
+            const res = await fetch('/api/load', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ id: item.id, session: targetSession }),
+            });
+            const body = await res.json().catch(() => ({}));
+            if (!res.ok || body.error) {
+              alert('Replace failed: ' + (body.error || res.status));
+            } else {
+              showToast('Loaded on display');
+            }
+          } catch (err) {
+            alert('Replace failed: ' + err.message);
+          } finally {
+            replace.disabled = false;
+            replace.textContent = 'Replace Display';
+          }
+        };
         const open = document.createElement('a'); open.className = 'open'; open.href = '/display/' + item.id; open.target = '_blank'; open.textContent = 'Open';
         const ctrl = document.createElement('a'); ctrl.className = 'open'; ctrl.style.background = '#5865F2';
         ctrl.href = '/controller/' + item.id; ctrl.target = '_blank'; ctrl.textContent = 'Present';
@@ -1026,7 +1256,7 @@ const LIBRARY_HTML = `<!DOCTYPE html>
           showToast('Deleted');
           load();
         };
-        actions.append(open, ctrl, share, del);
+        actions.append(replace, open, ctrl, share, del);
         el.append(top, uuid, actions);
         list.append(el);
       });

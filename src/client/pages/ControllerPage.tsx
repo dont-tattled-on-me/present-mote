@@ -54,7 +54,7 @@ export function ControllerPage() {
             <span className="badge">{state?.currentSlide ? state.currentSlide.pageNum : '—'}</span>
           </div>
           {state?.currentSlide ? (
-            <img id="currentImg" src={state.currentSlide.imageData} alt={`Slide ${state.currentSlide.pageNum}`} />
+            <img id="currentImg" src={state.currentSlide.imageData} alt={`Slide ${state.currentSlide.pageNum}`} loading="lazy" decoding="async" />
           ) : (
             <div className="placeholder">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={1.5}>
@@ -72,7 +72,7 @@ export function ControllerPage() {
             <span className="badge">{state?.nextSlide ? state.nextSlide.pageNum : '—'}</span>
           </div>
           {state?.nextSlide ? (
-            <img id="nextImg" src={state.nextSlide.imageData} alt={`Slide ${state.nextSlide.pageNum}`} />
+            <img id="nextImg" src={state.nextSlide.imageData} alt={`Slide ${state.nextSlide.pageNum}`} loading="lazy" decoding="async" />
           ) : (
             <div className="placeholder">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={1.5}>
