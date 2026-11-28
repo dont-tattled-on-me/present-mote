@@ -24,5 +24,4 @@ COPY src ./src
 RUN mkdir -p /app/uploads && chown -R bun:bun /app
 USER bun
 VOLUME ["/app/uploads"]
-EXPOSE 3000
 CMD ["bun", "run", "src/index.ts"]

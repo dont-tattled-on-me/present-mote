@@ -30,34 +30,24 @@ A *session* is a live presentation state (loaded PDF + current page + connected 
 
 ```bash
 cp .env.example .env
-# put TAILSCALE_AUTHKEY in .env — optional; omit for LAN-only
+# set CLOUDFLARE_TUNNEL_TOKEN in .env
 docker compose up -d --build
 ```
 
 Postgres + Redis are included: Postgres stores the presentation library and share links, Redis stores OAuth state. Without `DATABASE_URL`/`REDIS_URL` (plain local dev) the app runs open-mode: no persistence, no Discord login.
 
-LAN URL: http://<host-ip>:$HOST_PORT (HOST_PORT from .env, container listens on 3000).
+## Cloudflare Tunnel
 
-## Tailscale Funnel
+Set `CLOUDFLARE_TUNNEL_TOKEN` in `.env` and point the tunnel's public hostname in Cloudflare Zero Trust to `http://localhost:3000`. WebSocket upgrades work over `wss://` automatically, and no host ports are exposed.
 
-With TAILSCALE_AUTHKEY set, publish a public https URL:
-
-```bash
-docker compose exec tailscale tailscale funnel 3000
-```
-
-Funnel is managed from the Tailscale admin UI or the `tailscale funnel` subcommands. WebSocket upgrades work over wss automatically.
-
-**Security:** the funnel is PUBLIC — anyone with the URL controls your slides. Use tailnet-only access instead, or rely on the auth key's expiry.
+**Security:** a public Cloudflare Tunnel hostname exposes the app to anyone with the URL unless protected by Cloudflare Access or Discord OAuth + whitelist.
 
 ## Environment variables
 
 | Variable | Required | Description |
 |---|---|---|
-| TAILSCALE_AUTHKEY | no | Tailnet machine auth key; enables Tailscale daemon |
-| TS_HOSTNAME | no | Node name on tailnet (default: pres-controller) |
-| HOST_PORT | no | Host port for LAN access (default: 3000) |
-| PUBLIC_ORIGIN | no | Public URL for Discord OAuth (e.g. https://funnel.xxx) |
+| CLOUDFLARE_TUNNEL_TOKEN | yes | Cloudflare Tunnel token (`cloudflared` sidecar) |
+| PUBLIC_ORIGIN | no | Public URL for Discord OAuth (e.g. https://slides.example.com) |
 | DISCORD_CLIENT_ID | no | Discord OAuth app client ID |
 | DISCORD_CLIENT_SECRET | no | Discord OAuth app client secret |
 | DISCORD_REDIRECT_URI | no | Optional explicit Discord OAuth callback URL |

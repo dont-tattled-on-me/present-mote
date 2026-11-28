@@ -3,10 +3,6 @@ services:
     build: .
     image: pres-controller
     restart: unless-stopped
-    ports:
-      # LAN access for the display screen / local phones. Remove this to expose
-      # only via Tailscale Funnel.
-      - "${HOST_PORT:-3000}:3000"
     environment:
       PORT: "3000"
       DATABASE_URL: postgres://pres:pres@postgres:5432/pres
@@ -25,20 +21,15 @@ services:
     volumes:
       - uploads:/app/uploads
 
-  tailscale:
-    image: tailscale/tailscale:latest
+  cloudflared:
+    image: cloudflare/cloudflared:latest
     restart: unless-stopped
     network_mode: service:controller
     depends_on:
       - controller
+    command: tunnel --no-autoupdate run
     environment:
-      TS_AUTHKEY: ${TAILSCALE_AUTHKEY:-}
-      TS_HOSTNAME: ${TS_HOSTNAME:-pres-controller}
-      TS_STATE_DIR: /var/lib/tailscale
-      TS_USERSPACE: "true"
-      TS_EXTRA_ARGS: ${TS_EXTRA_ARGS:-}
-    volumes:
-      - ts-state:/var/lib/tailscale
+      TUNNEL_TOKEN: ${CLOUDFLARE_TUNNEL_TOKEN:-}
 
   postgres:
     image: postgres:16-alpine
@@ -67,7 +58,6 @@ services:
       retries: 12
 
 volumes:
-  ts-state:
   uploads:
   pgdata:
   redisdata:
