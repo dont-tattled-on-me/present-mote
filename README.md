@@ -43,7 +43,7 @@ LAN URL: http://<host-ip>:$HOST_PORT (HOST_PORT from .env, container listens on 
 With TAILSCALE_AUTHKEY set, publish a public https URL:
 
 ```bash
-docker compose exec controller tailscale funnel 3000
+docker compose exec tailscale tailscale funnel 3000
 ```
 
 Funnel is managed from the Tailscale admin UI or the `tailscale funnel` subcommands. WebSocket upgrades work over wss automatically.
@@ -63,5 +63,3 @@ Funnel is managed from the Tailscale admin UI or the `tailscale funnel` subcomma
 | SESSION_SECRET | no | Long random string for session signing |
 | DATABASE_URL | no | Postgres connection string; enables the persistent library (set automatically by docker compose) |
 | REDIS_URL | no | Redis connection string; used for OAuth state (set automatically by docker compose) |
-
-**Security:** the funnel is PUBLIC — anyone with the URL controls your slides. Use tailnet-only access instead, or rely on the auth key's expiry.

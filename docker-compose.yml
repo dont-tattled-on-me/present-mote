@@ -9,18 +9,34 @@ services:
       - "${HOST_PORT:-3000}:3000"
     environment:
       PORT: "3000"
-      TAILSCALE_AUTHKEY: ${TAILSCALE_AUTHKEY:-}   # enables the ts daemon when set
-      TS_HOSTNAME: ${TS_HOSTNAME:-pres-controller}
       DATABASE_URL: postgres://pres:pres@postgres:5432/pres
       REDIS_URL: redis://redis:6379
+      PUBLIC_ORIGIN: ${PUBLIC_ORIGIN:-}
+      DISCORD_CLIENT_ID: ${DISCORD_CLIENT_ID:-}
+      DISCORD_CLIENT_SECRET: ${DISCORD_CLIENT_SECRET:-}
+      SESSION_SECRET: ${SESSION_SECRET:-}
     depends_on:
       postgres:
         condition: service_healthy
       redis:
         condition: service_healthy
     volumes:
-      - ts-state:/var/lib/tailscale
       - uploads:/app/uploads
+
+  tailscale:
+    image: tailscale/tailscale:latest
+    restart: unless-stopped
+    network_mode: service:controller
+    depends_on:
+      - controller
+    environment:
+      TS_AUTHKEY: ${TAILSCALE_AUTHKEY:-}
+      TS_HOSTNAME: ${TS_HOSTNAME:-pres-controller}
+      TS_STATE_DIR: /var/lib/tailscale
+      TS_USERSPACE: "true"
+      TS_EXTRA_ARGS: ${TS_EXTRA_ARGS:-}
+    volumes:
+      - ts-state:/var/lib/tailscale
 
   postgres:
     image: postgres:16-alpine
@@ -53,4 +69,3 @@ volumes:
   uploads:
   pgdata:
   redisdata:
-

@@ -3,5 +3,4 @@ dist
 uploads
 .git
 .env
-!docker/entrypoint.sh
 test_pdf_path2d.mjs

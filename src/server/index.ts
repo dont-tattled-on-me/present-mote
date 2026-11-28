@@ -355,7 +355,7 @@ const DISPLAY_HTML = `<!DOCTYPE html>
   <style>
     * { margin: 0; padding: 0; box-sizing: border-box; }
     body { background: #000; min-height: 100vh; display: flex; align-items: center; justify-content: center; font-family: system-ui, sans-serif; }
-    #slide { max-width: 100%; max-height: 100vh; object-fit: contain; display: none; }
+    #slide { max-width: 100%; max-height: 100vh; object-fit: contain; }
     .status { position: fixed; bottom: 20px; right: 20px; color: #666; font-size: 14px; z-index: 1; }
     .connecting { color: #ffa500; }
     .connected { color: #00ff00; }
@@ -373,7 +373,7 @@ const DISPLAY_HTML = `<!DOCTYPE html>
   </style>
 </head>
 <body>
-  <img id="slide" src="" alt="Slide" />
+  <img id="slide" src="" alt="Slide" style="display: none;" />
   <div id="placeholder" style="display: none;">
     <svg width="64" height="64" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1"><rect x="3" y="4" width="18" height="13" rx="2"/><path d="M8 21h8M12 17v4"/></svg>
     <div>No presentation loaded</div>
@@ -392,14 +392,23 @@ const DISPLAY_HTML = `<!DOCTYPE html>
     let ws;
 
     function show(loaded) {
-      slide.style.display = loaded ? '' : 'none';
-      placeholder.style.display = loaded ? 'none' : '';
+      slide.style.display = loaded ? 'block' : 'none';
+      placeholder.style.display = loaded ? 'none' : 'flex';
     }
     function applySlide(payload) {
       if (payload && payload.currentSlide) {
         slide.src = payload.currentSlide.imageData;
         show(true);
+      } else {
+        show(false);
       }
+    }
+    function newSid() {
+      if (typeof crypto !== 'undefined' && crypto.randomUUID) return crypto.randomUUID();
+      return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, (c) => {
+        const r = (Math.random() * 16) | 0;
+        return (c === 'x' ? r : (r & 0x3) | 0x8).toString(16);
+      });
     }
 
     function connect(sessionId) {
@@ -422,7 +431,7 @@ const DISPLAY_HTML = `<!DOCTYPE html>
       fetch('/api/resolve/' + encodeURIComponent(part)).then(r => r.json()).then(async (res) => {
         let sid;
         if (res.kind === 'share' || res.kind === 'pdf') {
-          sid = crypto.randomUUID();
+          sid = newSid();
           const load = await fetch('/api/load', {
             method: 'POST', headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ id: res.id, session: sid }),
@@ -640,11 +649,19 @@ const CONTROLLER_HTML = `<!DOCTYPE html>
       nextBtn.disabled = currentPage >= totalPages - 1;
     }
 
+    function newSid() {
+      if (typeof crypto !== 'undefined' && crypto.randomUUID) return crypto.randomUUID();
+      return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, (c) => {
+        const r = (Math.random() * 16) | 0;
+        return (c === 'x' ? r : (r & 0x3) | 0x8).toString(16);
+      });
+    }
+
     if (part) {
       // Look up the id: live session ids never appear in the db, uuids/tokens resolve.
       fetch('/api/resolve/' + encodeURIComponent(part)).then(r => r.json()).then(res => {
         if (res.kind === 'pdf' || res.kind === 'share') {
-          const sid = crypto.randomUUID();
+          const sid = newSid();
           fetch('/api/load', {
             method: 'POST', headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ id: res.id, session: sid }),
