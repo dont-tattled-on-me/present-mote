@@ -9,7 +9,7 @@ import '../polyfills/path2d'
 import * as pdfjsLib from 'pdfjs-dist'
 import { createCanvas } from '@napi-rs/canvas'
 import * as store from './storage'
-import { discordConfigured, beginLogin, handleCallback, getUser, logoutCookie } from './auth'
+import { discordConfigured, beginLogin, handleCallback, getUser, logoutCookie, isOwner, isAllowedUser, getOwnerIds } from './auth'
 import { readdirSync, unlinkSync } from 'fs'
 
 const __filename = fileURLToPath(import.meta.url)
@@ -151,10 +151,53 @@ app.get('/auth/discord/callback', (c) => {
   if (!discordConfigured()) return c.text('discord auth not configured', 400)
   return handleCallback(c)
 })
-app.get('/api/me', (c) => {
-  return c.json({ discord: discordConfigured(), user: getUser(c) })
+app.get('/api/me', async (c) => {
+  let user = getUser(c)
+  if (user && !(await isAllowedUser(user.sub))) {
+    c.header('Set-Cookie', logoutCookie()['Set-Cookie'])
+    user = null
+  }
+  return c.json({
+    discord: discordConfigured(),
+    user,
+    isOwner: isOwner(user?.sub),
+    db: store.dbAvailable(),
+  })
 })
-app.get('/auth/logout', (c) => c.redirect('/library', { headers: logoutCookie() }))
+app.get('/auth/logout', (c) => {
+  c.header('Set-Cookie', logoutCookie()['Set-Cookie'])
+  return c.redirect('/library')
+})
+
+// ---- Whitelist (owner-only, Postgres) ----
+app.get('/api/whitelist', async (c) => {
+  const user = getUser(c)
+  if (!user || !isOwner(user.sub)) return c.json({ error: 'Forbidden' }, 403)
+  if (!store.dbAvailable()) return c.json({ error: 'Database not configured' }, 503)
+  return c.json({ items: await store.listWhitelist(), owners: getOwnerIds() })
+})
+
+app.post('/api/whitelist', async (c) => {
+  const user = getUser(c)
+  if (!user || !isOwner(user.sub)) return c.json({ error: 'Forbidden' }, 403)
+  if (!store.dbAvailable()) return c.json({ error: 'Database not configured' }, 503)
+  const body = await c.req.json<{ discordId?: string; note?: string }>().catch(() => ({}))
+  const discordId = (body.discordId || '').trim()
+  if (!/^\d{15,22}$/.test(discordId)) {
+    return c.json({ error: 'Invalid Discord user ID (15-22 digits)' }, 400)
+  }
+  const item = await store.addWhitelist(discordId, body.note?.trim() || null, user.sub)
+  return c.json({ ok: true, item })
+})
+
+app.delete('/api/whitelist/:discordId', async (c) => {
+  const user = getUser(c)
+  if (!user || !isOwner(user.sub)) return c.json({ error: 'Forbidden' }, 403)
+  if (!store.dbAvailable()) return c.json({ error: 'Database not configured' }, 503)
+  const discordId = c.req.param('discordId').trim()
+  await store.removeWhitelist(discordId)
+  return c.json({ ok: true })
+})
 
 // ---- PDF download (session or shared) ----
 function findPdf(id: string): string | null {
@@ -817,6 +860,16 @@ const LIBRARY_HTML = `<!DOCTYPE html>
     .toast { position: fixed; bottom: 24px; left: 50%; transform: translateX(-50%); background: #333; color: white; padding: 10px 18px; border-radius: 20px; font-size: 14px; opacity: 0; transition: opacity 0.2s; pointer-events: none; z-index: 10; }
     .toast.show { opacity: 1; }
     .notice { font-size: 13px; color: #999; margin-bottom: 10px; }
+    .notice.error { color: #ff3b30; font-weight: 600; }
+    .whitelist-box { background: white; border-radius: 12px; box-shadow: 0 2px 8px rgba(0,0,0,0.1); padding: 14px; margin-bottom: 14px; }
+    .whitelist-box h2 { font-size: 15px; color: #333; margin-bottom: 8px; }
+    .wl-form { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 10px; }
+    .wl-form input { flex: 1; min-width: 140px; padding: 8px 10px; border: 1px solid #ddd; border-radius: 8px; font-size: 14px; }
+    .wl-form button { padding: 8px 14px; border: none; border-radius: 8px; background: #007aff; color: white; font-size: 14px; font-weight: 600; cursor: pointer; }
+    .wl-row { display: flex; align-items: center; gap: 8px; padding: 6px 0; border-top: 1px solid #f0f0f0; font-size: 13px; }
+    .wl-id { font-family: ui-monospace, monospace; color: #333; }
+    .wl-note { color: #666; flex: 1; }
+    .wl-del { padding: 4px 10px; border: 1px solid #ff3b30; background: #fff; color: #ff3b30; border-radius: 6px; font-size: 12px; cursor: pointer; }
   </style>
 </head>
 <body>
@@ -828,6 +881,15 @@ const LIBRARY_HTML = `<!DOCTYPE html>
       <span class="user" id="userChip" style="display:none;"></span>
     </div>
     <div class="notice" id="notice" style="display:none;"></div>
+    <div class="whitelist-box" id="whitelistBox" style="display:none;">
+      <h2>Whitelist (Owner)</h2>
+      <form class="wl-form" id="wlForm">
+        <input id="wlId" type="text" placeholder="Discord User ID" required />
+        <input id="wlNote" type="text" placeholder="Note (optional)" />
+        <button type="submit">Allow</button>
+      </form>
+      <div id="wlList"></div>
+    </div>
     <div class="list" id="list"></div>
     <div class="empty" id="empty" style="display:none;">No saved presentations yet.<br /><a href="/controller">Upload one →</a></div>
   </div>
@@ -838,6 +900,11 @@ const LIBRARY_HTML = `<!DOCTYPE html>
     const loginBtn = document.getElementById('loginBtn');
     const userChip = document.getElementById('userChip');
     const notice = document.getElementById('notice');
+    const whitelistBox = document.getElementById('whitelistBox');
+    const wlForm = document.getElementById('wlForm');
+    const wlId = document.getElementById('wlId');
+    const wlNote = document.getElementById('wlNote');
+    const wlList = document.getElementById('wlList');
     const toast = document.getElementById('toast');
     let toastTimer;
     function showToast(text) {
@@ -847,9 +914,47 @@ const LIBRARY_HTML = `<!DOCTYPE html>
       toastTimer = setTimeout(() => toast.classList.remove('show'), 1800);
     }
 
+    async function loadWhitelist() {
+      const res = await fetch('/api/whitelist');
+      if (!res.ok) return;
+      const data = await res.json();
+      wlList.innerHTML = '';
+      (data.items || []).forEach(entry => {
+        const row = document.createElement('div'); row.className = 'wl-row';
+        const id = document.createElement('span'); id.className = 'wl-id'; id.textContent = entry.discordId;
+        const note = document.createElement('span'); note.className = 'wl-note'; note.textContent = entry.note || '';
+        const del = document.createElement('button'); del.className = 'wl-del'; del.textContent = 'Remove';
+        del.onclick = async () => {
+          await fetch('/api/whitelist/' + encodeURIComponent(entry.discordId), { method: 'DELETE' });
+          showToast('Removed from whitelist');
+          loadWhitelist();
+        };
+        row.append(id, note, del);
+        wlList.append(row);
+      });
+    }
+    wlForm.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const res = await fetch('/api/whitelist', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ discordId: wlId.value.trim(), note: wlNote.value.trim() }),
+      });
+      const body = await res.json().catch(() => ({}));
+      if (!res.ok) { alert(body.error || 'Failed to add'); return; }
+      wlId.value = ''; wlNote.value = '';
+      showToast('Whitelisted');
+      loadWhitelist();
+    });
+
     async function load() {
       const me = await fetch('/api/me').then(r => r.json());
       const lib = await fetch('/api/library').then(r => r.json());
+      if (new URLSearchParams(location.search).get('auth') === 'denied') {
+        notice.style.display = '';
+        notice.className = 'notice error';
+        notice.textContent = 'Access denied: your Discord account is not whitelisted.';
+      }
       if (me.discord && !me.user) {
         loginBtn.style.display = '';
         loginBtn.onclick = () => { location.href = '/auth/discord'; };
@@ -859,12 +964,18 @@ const LIBRARY_HTML = `<!DOCTYPE html>
         userChip.style.display = 'flex';
         userChip.innerHTML = '';
         const span = document.createElement('span');
-        span.textContent = me.user.username;
+        span.textContent = me.user.username + (me.isOwner ? ' (owner)' : '');
         const out = document.createElement('a');
         out.className = 'logout';
         out.href = '/auth/logout';
         out.textContent = 'sign out';
         userChip.append(span, out);
+      }
+      if (me.isOwner && me.db) {
+        whitelistBox.style.display = '';
+        loadWhitelist();
+      } else {
+        whitelistBox.style.display = 'none';
       }
       if (!lib.discord) {
         notice.style.display = '';

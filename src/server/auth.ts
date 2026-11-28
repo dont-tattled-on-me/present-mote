@@ -2,7 +2,7 @@
 // DISCORD_CLIENT_ID + DISCORD_CLIENT_SECRET. Session = signed cookie.
 import { createHash, randomBytes, createHmac } from 'node:crypto'
 import type { Context } from 'hono'
-import { kvSet, kvGet, kvDel } from './storage'
+import { kvSet, kvGet, kvDel, dbAvailable, isWhitelisted } from './storage'
 
 const DISCORD_AUTHORIZE = 'https://discord.com/oauth2/authorize'
 const DISCORD_TOKEN = 'https://discord.com/api/oauth2/token'
@@ -10,33 +10,62 @@ const DISCORD_USER = 'https://discord.com/api/users/@me'
 const SCOPES = 'identify email'
 const SESSION_TTL = 30 * 24 * 3600
 
+function envTrim(key: string): string {
+  return (process.env[key] || '').trim()
+}
+
 function secret(): string {
-  return process.env.SESSION_SECRET || 'dev-secret-change-me'
+  return envTrim('SESSION_SECRET') || 'dev-secret-change-me'
 }
 
 // Redirect URI must be a stable, registered URL. Prefer the explicit PUBLIC_ORIGIN
 // (required behind a tunnel/proxy where the request host is not the public one).
 function originOf(c: Context): string {
-  if (process.env.PUBLIC_ORIGIN) return process.env.PUBLIC_ORIGIN.replace(/\/$/, '')
-  return c.req.header('x-forwarded-proto')
-    ? `${c.req.header('x-forwarded-proto')}://${c.req.header('host')}`
-    : `${c.req.protocol ?? 'http'}://${c.req.header('host')}`
+  const pub = envTrim('PUBLIC_ORIGIN')
+  if (pub) return pub.replace(/\/$/, '')
+  const proto = c.req.header('x-forwarded-proto')
+  const host = c.req.header('host')
+  if (proto && host) return `${proto}://${host}`
+  return new URL(c.req.url).origin
+}
+
+function redirectUriOf(c: Context): string {
+  const explicit = envTrim('DISCORD_REDIRECT_URI')
+  if (explicit) return explicit
+  return `${originOf(c)}/auth/discord/callback`
 }
 
 export function discordConfigured(): boolean {
-  return !!(process.env.DISCORD_CLIENT_ID && process.env.DISCORD_CLIENT_SECRET)
+  return !!(envTrim('DISCORD_CLIENT_ID') && envTrim('DISCORD_CLIENT_SECRET'))
+}
+
+export function getOwnerIds(): string[] {
+  const raw = envTrim('DISCORD_OWNER_ID')
+  if (!raw) return []
+  return raw.split(',').map((s) => s.trim()).filter(Boolean)
+}
+
+export function isOwner(discordId: string | null | undefined): boolean {
+  if (!discordId) return false
+  return getOwnerIds().includes(discordId)
+}
+
+export async function isAllowedUser(discordId: string): Promise<boolean> {
+  if (isOwner(discordId)) return true
+  if (dbAvailable()) return await isWhitelisted(discordId)
+  return getOwnerIds().length === 0
 }
 
 // ---- code verifier / state, stored in redis (or memory) ----
 
 export async function beginLogin(c: Context): Promise<Response> {
-  const clientId = process.env.DISCORD_CLIENT_ID!
+  const clientId = envTrim('DISCORD_CLIENT_ID')
   const verifier = randomBytes(48).toString('base64url')
   const challenge = createHash('sha256').update(verifier).digest('base64url')
   const state = randomBytes(16).toString('base64url')
   await kvSet(`oauth:verifier:${state}`, verifier, 600)
   await kvSet(`oauth:state:${state}`, '1', 600)
-  const redirectUri = `${originOf(c)}/auth/discord/callback`
+  const redirectUri = redirectUriOf(c)
   const url = new URL(DISCORD_AUTHORIZE)
   url.search = new URLSearchParams({
     client_id: clientId,
@@ -57,17 +86,17 @@ export async function handleCallback(c: Context): Promise<Response> {
   if (!code || !state) return c.text('missing code/state', 400)
   if (!(await kvGet(`oauth:state:${state}`))) return c.text('invalid state (CSRF or expired)', 400)
   await kvDel(`oauth:state:${state}`)
-  const verifier = (await kvGet(`oauth:verifier:${state}`))!
+  const verifier = await kvGet(`oauth:verifier:${state}`)
   await kvDel(`oauth:verifier:${state}`)
-  const challenge = createHash('sha256').update(verifier).digest('base64url')
-  const redirectUri = `${originOf(c)}/auth/discord/callback`
+  if (!verifier) return c.text('expired oauth verifier', 400)
+  const redirectUri = redirectUriOf(c)
 
   const tokRes = await fetch(DISCORD_TOKEN, {
     method: 'POST',
     headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
     body: new URLSearchParams({
-      client_id: process.env.DISCORD_CLIENT_ID!,
-      client_secret: process.env.DISCORD_CLIENT_SECRET!,
+      client_id: envTrim('DISCORD_CLIENT_ID'),
+      client_secret: envTrim('DISCORD_CLIENT_SECRET'),
       grant_type: 'authorization_code',
       code,
       redirect_uri: redirectUri,
@@ -85,6 +114,10 @@ export async function handleCallback(c: Context): Promise<Response> {
   if (!userRes.ok) return c.text('discord user fetch failed', 502)
   const user = (await userRes.json()) as { id: string; username: string; email: string | null }
 
+  if (!(await isAllowedUser(user.id))) {
+    return c.redirect('/library?auth=denied')
+  }
+
   // opaque session: base64url(payload).hmac — stateless, no per-session redis row
   const payload = Buffer.from(JSON.stringify({
     sub: user.id,
@@ -95,11 +128,9 @@ export async function handleCallback(c: Context): Promise<Response> {
   const sig = createHmac('sha256', secret()).update(payload).digest('base64url')
   const session = `${payload}.${sig}`
 
-  return c.redirect('/library', {
-    headers: {
-      'Set-Cookie': `session=${session}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${SESSION_TTL}`,
-    },
-  })
+  const secure = originOf(c).startsWith('https://') ? '; Secure' : ''
+  c.header('Set-Cookie', `session=${session}; Path=/; HttpOnly; SameSite=Lax${secure}; Max-Age=${SESSION_TTL}`)
+  return c.redirect('/library')
 }
 
 export function getUser(c: Context): { sub: string; username: string; email: string | null } | null {

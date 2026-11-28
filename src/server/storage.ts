@@ -14,6 +14,13 @@ export type Present = {
   expiresAt: string | null
 }
 
+export type WhitelistEntry = {
+  discordId: string
+  note: string | null
+  addedBy: string | null
+  createdAt: string
+}
+
 let pool: Pool | null = null
 
 export function dbAvailable() {
@@ -44,6 +51,14 @@ export async function initDb() {
     CREATE TABLE IF NOT EXISTS shares (
       token TEXT PRIMARY KEY,
       "createdBy" TEXT,
+      "createdAt" TIMESTAMPTZ NOT NULL DEFAULT now()
+    )
+  `)
+  await db.query(`
+    CREATE TABLE IF NOT EXISTS whitelist (
+      "discordId" TEXT PRIMARY KEY,
+      note TEXT,
+      "addedBy" TEXT,
       "createdAt" TIMESTAMPTZ NOT NULL DEFAULT now()
     )
   `)
@@ -104,6 +119,39 @@ export async function getShare(token: string): Promise<Present | null> {
   if (!row) return null
   if (row.expiresAt && new Date(row.expiresAt).getTime() < Date.now()) return null
   return row
+}
+
+// ---- Whitelist (Postgres) ----
+
+export async function isWhitelisted(discordId: string): Promise<boolean> {
+  const res = await getPool().query(`SELECT 1 FROM whitelist WHERE "discordId" = $1`, [discordId])
+  return res.rowCount !== null && res.rowCount > 0
+}
+
+export async function listWhitelist(): Promise<WhitelistEntry[]> {
+  const res = await getPool().query(
+    `SELECT "discordId", note, "addedBy", "createdAt" FROM whitelist ORDER BY "createdAt" DESC`
+  )
+  return res.rows as WhitelistEntry[]
+}
+
+export async function addWhitelist(
+  discordId: string,
+  note: string | null,
+  addedBy: string | null
+): Promise<WhitelistEntry> {
+  const res = await getPool().query(
+    `INSERT INTO whitelist ("discordId", note, "addedBy")
+     VALUES ($1, $2, $3)
+     ON CONFLICT ("discordId") DO UPDATE SET note = EXCLUDED.note
+     RETURNING "discordId", note, "addedBy", "createdAt"`,
+    [discordId, note, addedBy]
+  )
+  return res.rows[0] as WhitelistEntry
+}
+
+export async function removeWhitelist(discordId: string): Promise<void> {
+  await getPool().query(`DELETE FROM whitelist WHERE "discordId" = $1`, [discordId])
 }
 
 // ---- Redis (PKCE + share token cache). Falls back to in-memory when unconfigured. ----

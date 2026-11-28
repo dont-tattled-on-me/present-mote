@@ -60,6 +60,8 @@ Funnel is managed from the Tailscale admin UI or the `tailscale funnel` subcomma
 | PUBLIC_ORIGIN | no | Public URL for Discord OAuth (e.g. https://funnel.xxx) |
 | DISCORD_CLIENT_ID | no | Discord OAuth app client ID |
 | DISCORD_CLIENT_SECRET | no | Discord OAuth app client secret |
+| DISCORD_REDIRECT_URI | no | Optional explicit Discord OAuth callback URL |
+| DISCORD_OWNER_ID | no | Owner Discord user ID(s), comma-separated; always allowed and manages DB whitelist |
 | SESSION_SECRET | no | Long random string for session signing |
 | DATABASE_URL | no | Postgres connection string; enables the persistent library (set automatically by docker compose) |
 | REDIS_URL | no | Redis connection string; used for OAuth state (set automatically by docker compose) |
